@@ -21,6 +21,7 @@ export const sellerApplications = db.collection("sellerApplications");
 export const auditLogs = db.collection("auditLogs"); // admin action history (role changes, bans, suspensions)
 export const websiteFeedback = db.collection("websiteFeedback"); // site-wide rating popup (separate from per-order reviews)
 export const pageViews = db.collection("pageViews"); // anonymised page-view tracking (visitorId only, no IP/UA)
+export const passwordResetRequests = db.collection("passwordResetRequests"); // admin-reviewed password recovery (hashed one-time codes only)
 
 /** Connects to MongoDB. Exits the process on failure (nothing can run without it). */
 export async function connectDb() {
@@ -100,6 +101,11 @@ export async function ensureIndexes() {
             pageViews.createIndex({ day: 1 }),
             pageViews.createIndex({ kind: 1, day: 1 }),
             pageViews.createIndex({ visitorId: 1, path: 1, createdAt: -1 }),
+            // Password recovery: one pending request per user, fast admin lists,
+            // unique token hash for the single-use reset code.
+            passwordResetRequests.createIndex({ userId: 1, status: 1 }),
+            passwordResetRequests.createIndex({ status: 1, createdAt: -1 }),
+            passwordResetRequests.createIndex({ tokenHash: 1 }, { unique: true, partialFilterExpression: { tokenHash: { $exists: true } } }),
             // One active application per user at a time. The composite index
             // below serves lookups; the unique partial index makes the
             // "one pending application" rule hold under concurrent submits

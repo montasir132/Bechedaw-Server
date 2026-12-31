@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { ObjectId } from "mongodb";
 
 import { requireRole, normalizeRole } from "../src/middlewares/authMiddleware.js";
-import { auditLogs, categories, listings, orders, pageViews, payments, reviews, sellerApplications, users, websiteFeedback } from "../src/config/db.js";
+import { auditLogs, categories, listings, orders, pageViews, passwordResetRequests, payments, reviews, sellerApplications, users, websiteFeedback } from "../src/config/db.js";
 import * as adminService from "../src/modules/admin/admin.service.js";
 import * as analyticsService from "../src/modules/analytics/analytics.service.js";
 import * as feedbackService from "../src/modules/feedback/feedback.service.js";
@@ -15,6 +15,8 @@ import * as reviewService from "../src/modules/reviews/reviews.service.js";
 import * as userService from "../src/modules/user/user.service.js";
 import { getFreeSlots } from "../src/utils/subscription.js";
 import { stripe, stripeWebhookSecret } from "../src/config/stripe.js";
+import * as passwordResetService from "../src/modules/passwordReset/passwordReset.service.js";
+import { detectLanguage, extractSearchIntent, looksLikeMarketplaceQuery, status as assistantStatus } from "../src/modules/assistant/assistant.service.js";
 
 function stub(target, key, value) {
     const previous = Object.getOwnPropertyDescriptor(target, key);
@@ -546,4 +548,86 @@ test("orders move confirmed -> preparing -> shipped and only the buyer can be ma
         restoreUpdate();
         restoreFind();
     }
+});
+
+// ---------------------------------------------------------------------------
+// Phase 9 — password recovery (admin-reviewed, Better Auth compatible hash)
+// ---------------------------------------------------------------------------
+
+test("password reset hashes with Better Auth's scrypt format and verifies round-trip", async () => {
+    const hash = await passwordResetService.hashPassword("TestPass123");
+    const [salt, key] = hash.split(":");
+    assert.equal(salt.length, 32);
+    assert.equal(key.length, 128);
+    assert.equal(await passwordResetService.verifyPassword(hash, "TestPass123"), true);
+    assert.equal(await passwordResetService.verifyPassword(hash, "WrongPass1"), false);
+    // two hashes of the same password use different salts
+    assert.notEqual(await passwordResetService.hashPassword("TestPass123"), hash);
+});
+
+test("password policy mirrors registration and request/reset validation rejects bad input", async () => {
+    assert.match(passwordResetService.validatePassword("short"), /8-128/);
+    assert.match(passwordResetService.validatePassword("alllowercase1"), /uppercase and lowercase/);
+    assert.equal(passwordResetService.validatePassword("GoodPass1"), null);
+
+    const badEmail = await passwordResetService.requestReset({ email: "not-an-email" });
+    assert.equal(badEmail.status, 400);
+
+    const badReset = await passwordResetService.resetPassword({ token: "x", newPassword: "GoodPass1" });
+    assert.equal(badReset.status, 400);
+    const weakReset = await passwordResetService.resetPassword({ token: "a".repeat(40), newPassword: "weak" });
+    assert.equal(weakReset.status, 400);
+    // unknown-but-well-formed token is a generic 400 (never reveals existence).
+    // Stubbed so the test never opens a database connection.
+    const restoreFind = stub(passwordResetRequests, "findOne", async () => null);
+    try {
+        const unknown = await passwordResetService.resetPassword({ token: "a".repeat(43), newPassword: "GoodPass1" });
+        assert.equal(unknown.status, 400);
+        assert.equal(unknown.body.message, "Invalid or expired reset code");
+    } finally {
+        restoreFind();
+    }
+});
+
+// ---------------------------------------------------------------------------
+// Phase 12 — bilingual assistant (pure detection / intent logic)
+// ---------------------------------------------------------------------------
+
+test("assistant detects Bangla, Banglish and English", () => {
+    assert.equal(detectLanguage("ঢাকায় ৩০ হাজার টাকার মধ্যে ফোন আছে?"), "bn");
+    assert.equal(detectLanguage("dhakay 30 hajarer moddhe phone ache?"), "bn-latn");
+    assert.equal(detectLanguage("How do I become a seller?"), "en");
+});
+
+test("assistant extracts budget, city and product keywords from Bangla and English", () => {
+    const bn = extractSearchIntent("ঢাকায় ৩০ হাজার টাকার মধ্যে ফোন আছে?");
+    assert.equal(bn.maxPrice, 30000);
+    assert.equal(bn.city, "dhaka");
+    assert.ok(bn.keywords.includes("phone"));
+    assert.ok(!bn.keywords.some((k) => /^\d+$/.test(k)), "digits must not leak into keywords");
+
+    const en = extractSearchIntent("Show me laptops under 30000");
+    assert.equal(en.maxPrice, 30000);
+    assert.ok(en.keywords.includes("laptops"));
+
+    const bengaliDigits = extractSearchIntent("ঢাকায় ২৫ হাজার টাকার মধ্যে বাইক");
+    assert.equal(bengaliDigits.maxPrice, 25000);
+    assert.equal(bengaliDigits.city, "dhaka");
+    assert.ok(bengaliDigits.keywords.includes("bike"));
+});
+
+test("assistant separates marketplace questions from unrelated questions", () => {
+    assert.equal(looksLikeMarketplaceQuery("ঢাকায় ৩০ হাজার টাকার মধ্যে ফোন আছে?"), true);
+    assert.equal(looksLikeMarketplaceQuery("Show me laptops under 30000"), true);
+    assert.equal(looksLikeMarketplaceQuery("dhakay phone ache?"), true);
+    assert.equal(looksLikeMarketplaceQuery("What is the capital of France?"), false);
+    assert.equal(looksLikeMarketplaceQuery("Who won the football match yesterday?"), false);
+});
+
+test("assistant status reports language support and now-unavailable Gemini as local engine", async () => {
+    const s = await assistantStatus();
+    assert.equal(s.status, 200);
+    assert.deepEqual(s.body.data.languages, ["en", "bn", "bn-latn"]);
+    assert.ok(Array.isArray(s.body.data.suggestedQuestions));
+    assert.ok(s.body.data.suggestedQuestions.some((q) => q.lang === "bn"));
 });

@@ -23,6 +23,7 @@ import wishlistRouter from "./modules/wishlist/wishlist.routes.js";
 import analyticsRouter from "./modules/analytics/analytics.routes.js";
 import assistantRouter from "./modules/assistant/assistant.routes.js";
 import feedbackRouter from "./modules/feedback/feedback.routes.js";
+import passwordResetRouter from "./modules/passwordReset/passwordReset.routes.js";
 
 const app = express();
 
@@ -83,6 +84,7 @@ app.use(analyticsRouter);
 app.use(assistantRouter);
 app.use(subscriptionRouter);
 app.use(feedbackRouter);
+app.use(passwordResetRouter);
 
 // ---------------------------------------------------------------------------
 // Fallbacks (keep these last)
