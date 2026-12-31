@@ -246,7 +246,18 @@ export const resetPassword = async (body) => {
     if (claimed.matchedCount === 0) return { status: 409, body: { message: "This reset code has already been used" } };
 
     const hashed = await hashPassword(newPassword);
-    const account = await db.collection("account").findOne({ userId: request.userId, providerId: "credential" });
+    // Better Auth's Mongo adapter stores account/session `userId` as an
+    // ObjectId, while older/legacy docs may hold the string form. Query the
+    // ObjectId form FIRST (that is the doc sign-in actually reads) and fall
+    // back to the string form - querying only the string form misses the real
+    // credential account and would insert a duplicate that sign-in ignores.
+    const oid = ObjectId.isValid(request.userId) ? new ObjectId(request.userId) : null;
+    const userIdForms = oid ? [oid, request.userId] : [request.userId];
+    let account = null;
+    for (const form of userIdForms) {
+        account = await db.collection("account").findOne({ userId: form, providerId: "credential" });
+        if (account) break;
+    }
     if (account) {
         await db.collection("account").updateOne(
             { _id: account._id },
@@ -254,19 +265,20 @@ export const resetPassword = async (body) => {
         );
     } else {
         // Social-only account: add a credential login so the user can sign in
-        // with email + the new password from now on.
+        // with email + the new password from now on. Store userId in the
+        // ObjectId form Better Auth's adapter reads.
         await db.collection("account").insertOne({
             accountId: request.userId,
             providerId: "credential",
-            userId: request.userId,
+            userId: oid ?? request.userId,
             password: hashed,
             createdAt: now,
             updatedAt: now,
         });
     }
 
-    // Revoke every existing session for that account.
-    await db.collection("session").deleteMany({ userId: request.userId });
+    // Revoke every existing session for that account (both userId forms).
+    await db.collection("session").deleteMany({ userId: { $in: userIdForms } });
 
     await writeAudit({
         action: "password_reset_completed",
