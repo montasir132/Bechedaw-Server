@@ -14,6 +14,7 @@ import {
     displaySubscriptionStatus,
     FREE_PLAN_MAX_ACTIVE_ITEMS,
     PREMIUM_SUBSCRIPTION_STATUSES,
+    getFreeSlots,
 } from "../../utils/subscription.js";
 
 // ---------------------------------------------------------------------------
@@ -176,6 +177,10 @@ export const getSubscription = async (user) => {
         .limit(1)
         .toArray();
 
+    // Live free-listing usage — same helper as /addListing and the dashboard,
+    // so the limit shown here can never diverge from the limit enforced there.
+    const freeSlots = await getFreeSlots(user);
+
     return {
         status: 200,
         body: {
@@ -189,6 +194,7 @@ export const getSubscription = async (user) => {
                 startedAt: vendor.subscriptionStartedAt ?? null,
                 expiresAt: plan === "premium" ? vendor.subscriptionExpiresAt ?? null : null,
                 maxActiveMenuItems: premium ? null : FREE_PLAN_MAX_ACTIVE_ITEMS,
+                freeSlots,
                 approvalStatus: latest[0]?.approvalStatus ?? vendor.subscriptionApprovalStatus ?? null,
                 paymentStatus: latest[0]?.paymentStatus ?? null,
                 refundStatus: latest[0]?.refundStatus ?? null,

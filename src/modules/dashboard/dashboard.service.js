@@ -3,7 +3,7 @@
 import { ObjectId } from "mongodb";
 import { users, orders, listings, payments, reviews, sellerApplications } from "../../config/db.js";
 import { countByStatus, sum, asString } from "../../utils/helpers.js";
-import { isPremium, subscriptionProjection } from "../../utils/subscription.js";
+import { isPremium, subscriptionProjection, getFreeSlots } from "../../utils/subscription.js";
 import { scopeId } from "../../middlewares/authMiddleware.js";
 
 const MARKETPLACE_ORDER = { listingId: { $exists: true } }; // excludes legacy pizza orders
@@ -11,7 +11,7 @@ const MARKETPLACE_ORDER = { listingId: { $exists: true } }; // excludes legacy p
 // Seller dashboard: listing funnel + order fulfilment + revenue + plan.
 export const sellerStats = async (user) => {
     const sellerId = user.id;
-    const [listingCounts, orderCounts, revenue, seller] = await Promise.all([
+    const [listingCounts, orderCounts, revenue, seller, freeSlots] = await Promise.all([
         countByStatus(listings, { sellerId }),
         countByStatus(orders, { ...MARKETPLACE_ORDER, sellerId }),
         payments
@@ -21,6 +21,7 @@ export const sellerStats = async (user) => {
             ])
             .toArray(),
         users.findOne({ _id: new ObjectId(sellerId) }, { projection: subscriptionProjection }),
+        getFreeSlots(user), // fresh from `user` + listings — same helper as /addListing
     ]);
 
     return {
@@ -35,11 +36,13 @@ export const sellerStats = async (user) => {
                 totalOrders: sum(orderCounts),
                 pendingOrders: orderCounts.pending ?? 0,
                 confirmedOrders: orderCounts.confirmed ?? 0,
+                preparingOrders: orderCounts.preparing ?? 0,
                 shippedOrders: orderCounts.shipped ?? 0,
                 deliveredOrders: orderCounts.delivered ?? 0,
                 revenue: revenue[0]?.total ?? 0,
                 paidCount: revenue[0]?.count ?? 0,
                 subscriptionPlan: isPremium(seller) ? "premium" : "free",
+                freeSlots,
             },
         },
     };
@@ -65,6 +68,7 @@ export const buyerStats = async (user, query) => {
                 totalOrders: sum(orderCounts),
                 pendingOrders: orderCounts.pending ?? 0,
                 confirmedOrders: orderCounts.confirmed ?? 0,
+                preparingOrders: orderCounts.preparing ?? 0,
                 shippedOrders: orderCounts.shipped ?? 0,
                 deliveredOrders: orderCounts.delivered ?? 0,
                 cancelledOrders: orderCounts.cancelled ?? 0,
@@ -116,6 +120,7 @@ export const adminStats = async () => {
                 pendingListings,
                 totalOrders: sum(orderCounts),
                 paidOrders: paidOrderCount,
+                preparingOrders: orderCounts.preparing ?? 0,
                 grossRevenue: money.paid?.total ?? 0,
                 refundedRevenue: money.refunded?.total ?? 0,
                 pendingApplications,

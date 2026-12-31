@@ -1,6 +1,6 @@
 // Marketplace order lifecycle. Order status and payment status are ALWAYS
-// separate fields: status = fulfilment (pending -> confirmed -> shipped ->
-// delivered, plus cancelled/refunded), paymentStatus = money state
+// separate fields: status = fulfilment (pending -> confirmed -> preparing ->
+// shipped -> delivered, plus cancelled/refunded), paymentStatus = money state
 // (unpaid/paid/failed/refunded). Ownership is derived from the verified JWT —
 // buyerId/sellerId in the request body are never trusted.
 import { ObjectId } from "mongodb";
@@ -9,16 +9,17 @@ import { asString, attachUserNames, contains, getPagination, isValidId, pageBody
 import { bad } from "../../utils/validate.js";
 import { stripe } from "../../config/stripe.js";
 
-export const ORDER_STATUSES = ["pending", "confirmed", "shipped", "delivered", "cancelled", "refunded"];
+export const ORDER_STATUSES = ["pending", "confirmed", "preparing", "shipped", "delivered", "cancelled", "refunded"];
 export const PAYMENT_STATUSES = ["unpaid", "paid", "failed", "refunded"];
 
 const VALID_TRANSITIONS = {
     // buyer cancels an unpaid order; seller declines an unpaid order
     pending: ["cancelled"],
-    // paid: seller ships (paid orders are never plain-cancelled — they go
-    // through the admin refund flow instead)
-    confirmed: ["shipped"],
-    // buyer confirms receipt
+    // paid (set by Stripe): seller starts preparing the item
+    confirmed: ["preparing"],
+    // seller ships the prepared item
+    preparing: ["shipped"],
+    // buyer confirms receipt (seller/admin can never set delivered — see updateStatus)
     shipped: ["delivered"],
     delivered: [],
     cancelled: [],
@@ -159,7 +160,7 @@ export const sellerOrders = async (user, query) => {
     return { status: 200, body: pageBody("Orders fetched", await withNames(items), total, { page, limit }) };
 };
 
-/** Seller fulfilment actions: decline an unpaid order, ship a confirmed one. */
+/** Seller fulfilment actions: decline an unpaid order, prepare/ship a paid one. */
 export const updateStatus = async (user, id, body) => {
     const { order, error } = await findVisibleOrder(user, id);
     if (error) return error;
@@ -169,6 +170,12 @@ export const updateStatus = async (user, id, body) => {
     const { value: next, error: statusError } = readStatus(body?.status, ORDER_STATUSES);
     if (statusError) return bad(statusError);
     if (!next) return bad(`status must be ${ORDER_STATUSES.join(", ")}`);
+
+    // Delivery is the BUYER's assertion of receipt — a seller can never claim
+    // it through this endpoint (admins may set it on the buyer's behalf).
+    if (next === "delivered" && !isAdmin) {
+        return { status: 403, body: { message: "Only the buyer can confirm delivery" } };
+    }
 
     const allowed = VALID_TRANSITIONS[order.status] ?? [];
     if (!allowed.includes(next)) {

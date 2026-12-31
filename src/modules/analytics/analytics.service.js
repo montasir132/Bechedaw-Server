@@ -1,6 +1,6 @@
 // Marketplace analytics (admin): MongoDB aggregation pipelines over the real
 // collections — no cached/duplicated stat documents to drift out of sync.
-import { categories, listings, orders, payments, reviews, users } from "../../config/db.js";
+import { listings, orders, payments, reviews, sellerApplications, users } from "../../config/db.js";
 import { bad } from "../../utils/validate.js";
 
 const MARKETPLACE_ORDER = { listingId: { $exists: true } };

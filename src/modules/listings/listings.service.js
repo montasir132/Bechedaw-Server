@@ -5,6 +5,7 @@ import { ObjectId } from "mongodb";
 import { categories, listings, orders, reviews, users } from "../../config/db.js";
 import { asString, attachUserNames, contains, getPagination, isValidId, pageBody, readStatus, sum, countByStatus } from "../../utils/helpers.js";
 import { bad, collect, isImageURL, numInRange, oneOfVal, strInRange, trimmed } from "../../utils/validate.js";
+import { getFreeSlots } from "../../utils/subscription.js";
 
 export const LISTING_STATUSES = ["pending", "approved", "rejected", "inactive", "sold"];
 export const CONDITIONS = ["new", "like-new", "used", "refurbished"];
@@ -14,7 +15,9 @@ const SORTS = {
     price_desc: { price: -1 },
     popular: { views: -1 },
 };
-const CONFIRMED_ORDER_STATUSES = ["confirmed", "shipped", "delivered"];
+// Order statuses that lock the price: every state a PAID order can be in
+// (preparing is paid too — it only exists after confirmation).
+const CONFIRMED_ORDER_STATUSES = ["confirmed", "preparing", "shipped", "delivered"];
 
 // ---------------------------------------------------------------------------
 // Shared helpers
@@ -211,6 +214,21 @@ export const create = async (user, body) => {
     const cat = await requireCategory(v.value.categoryId);
     if (cat.error) return bad(cat.error);
 
+    // Free plan: 3 listings max (rejected frees a slot, withdrawn/inactive
+    // still counts — see FREE_SLOT_STATUSES). Premium is unlimited. Slot state
+    // is read fresh from the `user` collection via the shared helper.
+    const slots = await getFreeSlots(user);
+    if (!slots.premium && slots.used >= slots.limit) {
+        return {
+            status: 403,
+            body: {
+                message: "Free listing limit reached (3). Subscribe to Premium to create more listings.",
+                code: "LISTING_LIMIT_REACHED", // the client keys its Premium popup off this
+                data: { used: slots.used, limit: 3, remaining: 0, premium: false },
+            },
+        };
+    }
+
     const now = new Date();
     const doc = {
         sellerId: user.id, // from the verified JWT — never from the body
@@ -276,10 +294,19 @@ export const remove = async (user, id) => {
     }
     const denied = assertCanWriteListing(user);
     if (denied) return denied;
-    // Orders keep their denormalized listingTitle/price snapshots, so history
-    // survives this delete.
-    await listings.deleteOne({ _id: existing._id });
-    return { status: 200, body: { message: "Listing deleted. Existing orders keep their records." } };
+
+    // SOFT delete: a withdrawn listing is kept (status "inactive") so its
+    // history survives AND it keeps occupying its free slot — otherwise the
+    // 3-listing limit could be bypassed by deleting. Listings that already
+    // have orders can't be withdrawn at all: the order history must stay
+    // attached to a real listing document. (Admin hard-delete lives in
+    // adminRemove — moderation frees the slot on purpose.)
+    const orderCount = await orders.countDocuments({ listingId: id });
+    if (orderCount > 0) {
+        return { status: 409, body: { message: "This listing has order history and can't be removed" } };
+    }
+    await listings.updateOne({ _id: existing._id }, { $set: { status: "inactive", updatedAt: new Date() } });
+    return { status: 200, body: { message: "Listing withdrawn" } };
 };
 
 export const myListings = async (user, query) => {
@@ -296,12 +323,19 @@ export const myListings = async (user, query) => {
     const { sort, error: sortError } = readSort(query.sort);
     if (sortError) return bad(sortError);
 
-    const total = await listings.countDocuments(match);
-    const items = await listings.find(match).sort(sort).skip(skip).limit(limit).toArray();
-    const statusCounts = await countByStatus(listings, { sellerId: user.id });
+    const [total, items, statusCounts, freeSlots] = await Promise.all([
+        listings.countDocuments(match),
+        listings.find(match).sort(sort).skip(skip).limit(limit).toArray(),
+        countByStatus(listings, { sellerId: user.id }),
+        getFreeSlots(user),
+    ]);
     return {
         status: 200,
-        body: { ...pageBody("Listings fetched", items, total, { page, limit }), statusCounts: { ...statusCounts, total: sum(statusCounts) } },
+        body: {
+            ...pageBody("Listings fetched", items, total, { page, limit }),
+            statusCounts: { ...statusCounts, total: sum(statusCounts) },
+            freeSlots,
+        },
     };
 };
 

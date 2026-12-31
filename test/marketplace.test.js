@@ -3,13 +3,15 @@ import assert from "node:assert/strict";
 import { ObjectId } from "mongodb";
 
 import { requireRole, normalizeRole } from "../src/middlewares/authMiddleware.js";
-import { categories, listings, orders, payments, reviews } from "../src/config/db.js";
+import { auditLogs, categories, listings, orders, payments, reviews, users } from "../src/config/db.js";
+import * as adminService from "../src/modules/admin/admin.service.js";
 import * as listingService from "../src/modules/listings/listings.service.js";
 import * as orderService from "../src/modules/orders/orders.service.js";
 import * as paymentService from "../src/modules/payments/payments.service.js";
 import * as subscriptionService from "../src/modules/subscription/subscription.service.js";
 import * as reviewService from "../src/modules/reviews/reviews.service.js";
 import * as userService from "../src/modules/user/user.service.js";
+import { getFreeSlots } from "../src/utils/subscription.js";
 import { stripe, stripeWebhookSecret } from "../src/config/stripe.js";
 
 function stub(target, key, value) {
@@ -49,6 +51,9 @@ test("listing creation takes seller/status fields from server-side identity and 
     const categoryId = new ObjectId();
     let inserted;
     const restoreCategory = stub(categories, "findOne", async () => ({ _id: categoryId, name: "Audit category", isActive: true }));
+    // create() reads the free-slot state fresh (user doc + counted listings).
+    const restoreUser = stub(users, "findOne", async () => ({ subscriptionPlan: "free" }));
+    const restoreCount = stub(listings, "countDocuments", async () => 0);
     const restoreInsert = stub(listings, "insertOne", async (doc) => {
         inserted = doc;
         return { insertedId: new ObjectId() };
@@ -77,6 +82,8 @@ test("listing creation takes seller/status fields from server-side identity and 
         assert.equal(inserted.views, 0);
     } finally {
         restoreInsert();
+        restoreCount();
+        restoreUser();
         restoreCategory();
     }
 });
@@ -249,6 +256,290 @@ test("a repeated Stripe refund webhook does not repeat the local refund writes",
         assert.equal(await paymentService.handleOrderWebhook(event), true);
         assert.equal(await paymentService.handleOrderWebhook(event), true);
         assert.equal(writes, 0);
+    } finally {
+        restoreUpdate();
+        restoreFind();
+    }
+});
+
+// ---------------------------------------------------------------------------
+// Phase 2 — admin role management
+// ---------------------------------------------------------------------------
+
+test("role changes refuse self-edits, protect the last admin, and write an audit trail", async () => {
+    const actorId = new ObjectId().toHexString();
+    const targetId = new ObjectId().toHexString();
+    const actor = { id: actorId, role: "admin", email: "admin@bechedaw.test" };
+
+    let target = null; // what users.findOne returns
+    let activeAdmins = 2; // what users.countDocuments returns
+    let updateSet = null; // captured $set of the role write
+    let auditDoc = null; // captured audit insert
+    let writes = 0;
+
+    const restoreFind = stub(users, "findOne", async () => target);
+    const restoreCount = stub(users, "countDocuments", async () => activeAdmins);
+    const restoreUpdate = stub(users, "updateOne", async (filter, update) => {
+        writes += 1;
+        updateSet = update.$set;
+        return { matchedCount: 1 };
+    });
+    const restoreAudit = stub(auditLogs, "insertOne", async (doc) => {
+        auditDoc = doc;
+        return { insertedId: new ObjectId() };
+    });
+    try {
+        // invalid role -> 400, no database access at all
+        const badRole = await adminService.updateUserRole(actor, targetId, { role: "superuser" });
+        assert.equal(badRole.status, 400);
+        assert.equal(writes, 0);
+        const missingRole = await adminService.updateUserRole(actor, targetId, {});
+        assert.equal(missingRole.status, 400);
+        assert.equal(auditDoc, null);
+
+        // unknown target -> 404
+        target = null;
+        const missing = await adminService.updateUserRole(actor, targetId, { role: "user" });
+        assert.equal(missing.status, 404);
+
+        // changing your own role -> 400 (blocks self-promotion AND self-demotion)
+        target = { _id: new ObjectId(actorId), role: "admin", email: actor.email };
+        const self = await adminService.updateUserRole(actor, actorId, { role: "seller" });
+        assert.equal(self.status, 400);
+        assert.equal(self.body.message, "You can't change your own role");
+        assert.equal(writes, 0);
+
+        // demoting the last active admin -> 400
+        target = { _id: new ObjectId(targetId), role: "admin", email: "other@bechedaw.test" };
+        activeAdmins = 1;
+        const lastAdmin = await adminService.updateUserRole(actor, targetId, { role: "user" });
+        assert.equal(lastAdmin.status, 400);
+        assert.equal(lastAdmin.body.message, "At least one active administrator must remain");
+        assert.equal(writes, 0);
+
+        // a blocked account can never be promoted to admin -> 400
+        target = { _id: new ObjectId(targetId), role: "user", email: "blocked@bechedaw.test", isBanned: true };
+        const blockedPromote = await adminService.updateUserRole(actor, targetId, { role: "admin" });
+        assert.equal(blockedPromote.status, 400);
+        assert.equal(writes, 0);
+
+        // happy path: legacy alias input is stored canonically and audited
+        target = { _id: new ObjectId(targetId), role: "customer", email: "legacy@bechedaw.test", name: "Legacy User" };
+        const promoted = await adminService.updateUserRole(actor, targetId, { role: "vendor" });
+        assert.equal(promoted.status, 200);
+        assert.equal(updateSet.role, "seller");
+        assert.equal(updateSet.sellerStatus, "approved");
+        assert.equal(updateSet.sellerSuspended, false);
+        assert.equal(updateSet.businessName, "Legacy User");
+        assert.ok(updateSet.updatedAt instanceof Date);
+        assert.equal(auditDoc.action, "role_change");
+        assert.equal(auditDoc.actorId, actorId);
+        assert.equal(auditDoc.actorEmail, actor.email);
+        assert.equal(auditDoc.targetId, targetId);
+        assert.equal(auditDoc.targetEmail, "legacy@bechedaw.test");
+        assert.equal(auditDoc.previousRole, "user"); // "customer" normalized
+        assert.equal(auditDoc.newRole, "seller"); // "vendor" normalized
+        assert.ok(auditDoc.createdAt instanceof Date);
+    } finally {
+        restoreAudit();
+        restoreUpdate();
+        restoreCount();
+        restoreFind();
+    }
+
+    // The service itself is only reachable behind verifyAdmin — non-admins
+    // are rejected by the role gate before any business logic runs.
+    assert.equal(runGate(requireRole("admin"), { role: "user" }).status, 403);
+    assert.equal(runGate(requireRole("admin"), { role: "seller" }).status, 403);
+    assert.equal(runGate(requireRole("admin"), { role: "admin" }).next, true);
+});
+
+// ---------------------------------------------------------------------------
+// Phase 4 — three free listings
+// ---------------------------------------------------------------------------
+
+test("the free listing limit counts 3 slots, skips rejected, and never blocks premium", async () => {
+    const sellerId = new ObjectId().toHexString();
+    const categoryId = new ObjectId();
+    let used = 3;
+    let premium = false;
+    let capturedFilter = null;
+    let inserted = 0;
+
+    const body = {
+        title: "Limited test item",
+        description: "A listing used to exercise the free plan limit.",
+        price: 40,
+        categoryId: categoryId.toHexString(),
+        condition: "used",
+        location: "Dhaka",
+        images: ["https://images.unsplash.com/photo-limit-test"],
+    };
+    const seller = { id: sellerId, role: "seller", sellerStatus: "approved", sellerSuspended: false };
+
+    const restoreCategory = stub(categories, "findOne", async () => ({ _id: categoryId, name: "Audit category", isActive: true }));
+    const restoreUser = stub(users, "findOne", async () =>
+        premium ? { subscriptionPlan: "premium", subscriptionStatus: "active" } : { subscriptionPlan: "free" }
+    );
+    const restoreCount = stub(listings, "countDocuments", async (filter) => {
+        capturedFilter = filter;
+        return used;
+    });
+    const restoreInsert = stub(listings, "insertOne", async () => {
+        inserted += 1;
+        return { insertedId: new ObjectId() };
+    });
+    try {
+        const blocked = await listingService.create(seller, body);
+        assert.equal(blocked.status, 403);
+        assert.equal(blocked.body.code, "LISTING_LIMIT_REACHED"); // client Premium-popup contract
+        assert.deepEqual(blocked.body.data, { used: 3, limit: 3, remaining: 0, premium: false });
+        assert.equal(inserted, 0);
+        // The counted statuses are pending/approved/sold/inactive — NOT rejected.
+        assert.equal(capturedFilter.sellerId, sellerId);
+        assert.deepEqual(capturedFilter.status.$in, ["pending", "approved", "sold", "inactive"]);
+        assert.ok(!capturedFilter.status.$in.includes("rejected"));
+
+        // Premium is unlimited even far above the free cap.
+        premium = true;
+        used = 9;
+        const overCap = await listingService.create(seller, body);
+        assert.equal(overCap.status, 201);
+        assert.equal(inserted, 1);
+
+        // Under the cap the free plan creates the listing as usual.
+        premium = false;
+        used = 2;
+        const underCap = await listingService.create(seller, body);
+        assert.equal(underCap.status, 201);
+        assert.equal(inserted, 2);
+    } finally {
+        restoreInsert();
+        restoreCount();
+        restoreUser();
+        restoreCategory();
+    }
+});
+
+test("getFreeSlots reports usage with a floor of zero and null remaining for premium", async () => {
+    const userId = new ObjectId().toHexString();
+    let used = 5;
+    let premium = false;
+    const restoreUser = stub(users, "findOne", async () =>
+        premium ? { subscriptionPlan: "premium", subscriptionStatus: "active" } : { subscriptionPlan: "free" }
+    );
+    const restoreCount = stub(listings, "countDocuments", async () => used);
+    try {
+        assert.deepEqual(await getFreeSlots({ id: userId }), { used: 5, limit: 3, remaining: 0, premium: false });
+        used = 1;
+        assert.deepEqual(await getFreeSlots({ id: userId }), { used: 1, limit: 3, remaining: 2, premium: false });
+        premium = true;
+        assert.deepEqual(await getFreeSlots({ id: userId }), { used: 1, limit: 3, remaining: null, premium: true });
+    } finally {
+        restoreCount();
+        restoreUser();
+    }
+});
+
+test("seller delete withdraws a listing without orders and refuses one with order history", async () => {
+    const id = new ObjectId();
+    const seller = { id: "seller-1", role: "seller", sellerStatus: "approved", sellerSuspended: false };
+    let orderRefs = 0;
+    let updateSet = null;
+    let hardDeletes = 0;
+
+    const restoreFind = stub(listings, "findOne", async () => ({ _id: id, sellerId: "seller-1", title: "Existing item", status: "approved" }));
+    const restoreOrders = stub(orders, "countDocuments", async () => orderRefs);
+    const restoreUpdate = stub(listings, "updateOne", async (filter, update) => {
+        updateSet = update.$set;
+        return { matchedCount: 1 };
+    });
+    const restoreDelete = stub(listings, "deleteOne", async () => {
+        hardDeletes += 1;
+        return { deletedCount: 1 };
+    });
+    try {
+        orderRefs = 1;
+        const refused = await listingService.remove(seller, id.toHexString());
+        assert.equal(refused.status, 409);
+        assert.equal(refused.body.message, "This listing has order history and can't be removed");
+        assert.equal(updateSet, null);
+
+        orderRefs = 0;
+        const withdrawn = await listingService.remove(seller, id.toHexString());
+        assert.equal(withdrawn.status, 200);
+        assert.equal(withdrawn.body.message, "Listing withdrawn");
+        assert.equal(updateSet.status, "inactive");
+        assert.ok(updateSet.updatedAt instanceof Date);
+        assert.equal(hardDeletes, 0); // the seller path is never a hard delete
+    } finally {
+        restoreDelete();
+        restoreUpdate();
+        restoreOrders();
+        restoreFind();
+    }
+});
+
+// ---------------------------------------------------------------------------
+// Phase 5 — order fulfilment gains "preparing"
+// ---------------------------------------------------------------------------
+
+test("preparing is a first-class order status in the fulfilment table", () => {
+    assert.ok(orderService.ORDER_STATUSES.includes("preparing"));
+    assert.deepEqual(orderService.VALID_TRANSITIONS.pending, ["cancelled"]);
+    assert.deepEqual(orderService.VALID_TRANSITIONS.confirmed, ["preparing"]);
+    assert.deepEqual(orderService.VALID_TRANSITIONS.preparing, ["shipped"]);
+    assert.deepEqual(orderService.VALID_TRANSITIONS.shipped, ["delivered"]);
+    assert.deepEqual(orderService.VALID_TRANSITIONS.delivered, []);
+    // every status is accepted by the ?status= filters (they read ORDER_STATUSES)
+    assert.ok(orderService.ORDER_STATUSES.includes("confirmed"));
+    assert.ok(orderService.ORDER_STATUSES.includes("shipped"));
+});
+
+test("orders move confirmed -> preparing -> shipped and only the buyer can be marked delivered", async () => {
+    const id = new ObjectId();
+    let current = {
+        _id: id,
+        buyerId: "buyer-1",
+        sellerId: "seller-1",
+        listingId: new ObjectId().toHexString(),
+        status: "confirmed",
+        paymentStatus: "paid",
+    };
+    let writes = 0;
+    const restoreFind = stub(orders, "findOne", async () => ({ ...current }));
+    const restoreUpdate = stub(orders, "updateOne", async (filter, update) => {
+        if (filter.status !== undefined && filter.status !== current.status) return { matchedCount: 0 };
+        writes += 1;
+        current = { ...current, ...update.$set };
+        return { matchedCount: 1 };
+    });
+    const seller = { id: "seller-1", role: "seller" };
+    try {
+        // confirmed can no longer jump straight to shipped
+        const skip = await orderService.updateStatus(seller, id.toHexString(), { status: "shipped" });
+        assert.equal(skip.status, 409);
+
+        const prep = await orderService.updateStatus(seller, id.toHexString(), { status: "preparing" });
+        assert.equal(prep.status, 200);
+        assert.equal(current.status, "preparing");
+
+        const ship = await orderService.updateStatus(seller, id.toHexString(), { status: "shipped" });
+        assert.equal(ship.status, 200);
+        assert.equal(current.status, "shipped");
+
+        // the seller may NOT confirm delivery...
+        const denied = await orderService.updateStatus(seller, id.toHexString(), { status: "delivered" });
+        assert.equal(denied.status, 403);
+        assert.equal(denied.body.message, "Only the buyer can confirm delivery");
+        assert.equal(current.status, "shipped");
+        assert.equal(writes, 2);
+
+        // ...but an admin may set it on the buyer's behalf
+        const byAdmin = await orderService.updateStatus({ id: "admin-1", role: "admin" }, id.toHexString(), { status: "delivered" });
+        assert.equal(byAdmin.status, 200);
+        assert.equal(current.status, "delivered");
+        assert.equal(writes, 3);
     } finally {
         restoreUpdate();
         restoreFind();

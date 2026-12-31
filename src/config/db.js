@@ -18,6 +18,7 @@ export const listings = db.collection("listings");
 export const payments = db.collection("payments");
 export const reviews = db.collection("reviews");
 export const sellerApplications = db.collection("sellerApplications");
+export const auditLogs = db.collection("auditLogs"); // admin action history (role changes, bans, suspensions)
 
 /** Connects to MongoDB. Exits the process on failure (nothing can run without it). */
 export async function connectDb() {
@@ -92,6 +93,10 @@ export async function ensureIndexes() {
             // Admin user management: role filters + name/email search.
             users.createIndex({ role: 1 }),
             users.createIndex({ email: 1 }),
+            // Audit log reads: newest-first pages, action-filtered pages, target lookups.
+            auditLogs.createIndex({ createdAt: -1 }),
+            auditLogs.createIndex({ action: 1, createdAt: -1 }),
+            auditLogs.createIndex({ targetId: 1 }),
         ]);
         console.log(`Indexes ready on database "${DB_NAME}"`);
     } catch (err) {
