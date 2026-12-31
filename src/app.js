@@ -22,6 +22,7 @@ import reviewsRouter from "./modules/reviews/reviews.routes.js";
 import wishlistRouter from "./modules/wishlist/wishlist.routes.js";
 import analyticsRouter from "./modules/analytics/analytics.routes.js";
 import assistantRouter from "./modules/assistant/assistant.routes.js";
+import feedbackRouter from "./modules/feedback/feedback.routes.js";
 
 const app = express();
 
@@ -81,6 +82,7 @@ app.use(adminRouter);
 app.use(analyticsRouter);
 app.use(assistantRouter);
 app.use(subscriptionRouter);
+app.use(feedbackRouter);
 
 // ---------------------------------------------------------------------------
 // Fallbacks (keep these last)

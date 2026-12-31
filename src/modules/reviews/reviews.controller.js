@@ -21,6 +21,11 @@ export const remove = async (req, res) => {
     res.status(r.status).send(r.body);
 };
 
+export const reply = async (req, res) => {
+    const r = await reviewsService.reply(req.user, req.params.id, req.body);
+    res.status(r.status).send(r.body);
+};
+
 export const forListing = async (req, res) => {
     const r = await reviewsService.forListing(req.params.id, req.query);
     res.status(r.status).send(r.body);

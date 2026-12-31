@@ -19,6 +19,8 @@ export const payments = db.collection("payments");
 export const reviews = db.collection("reviews");
 export const sellerApplications = db.collection("sellerApplications");
 export const auditLogs = db.collection("auditLogs"); // admin action history (role changes, bans, suspensions)
+export const websiteFeedback = db.collection("websiteFeedback"); // site-wide rating popup (separate from per-order reviews)
+export const pageViews = db.collection("pageViews"); // anonymised page-view tracking (visitorId only, no IP/UA)
 
 /** Connects to MongoDB. Exits the process on failure (nothing can run without it). */
 export async function connectDb() {
@@ -33,6 +35,14 @@ export async function connectDb() {
 
 /** Indexes make the filtered/sorted lists fast. Safe to run on every start. */
 export async function ensureIndexes() {
+    // Reviews now allow one product + one seller review per order, so the old
+    // unique orderId_1 index must go. It may not exist yet on a fresh
+    // database — a failed drop is fine, everything else must still run.
+    try {
+        await reviews.dropIndex("orderId_1");
+    } catch {
+        // index does not exist — nothing to drop
+    }
     try {
         await Promise.all([
             // Legacy PizzaHub menu/subscription indexes are intentionally NOT
@@ -76,10 +86,20 @@ export async function ensureIndexes() {
                 { unique: true, partialFilterExpression: { transactionId: { $exists: true } } }
             ),
             payments.createIndex({ orderId: 1 }),
-            // One review per order (unique) plus fast per-listing/per-seller lookups.
-            reviews.createIndex({ orderId: 1 }, { unique: true }),
+            // One review per (order, type): a buyer can leave a product review
+            // AND a seller review for the same order, never two of either.
+            // (Legacy missing-type docs index as `type: null` — the old unique
+            // orderId_1 index is dropped just below.)
+            reviews.createIndex({ orderId: 1, type: 1 }, { unique: true }),
             reviews.createIndex({ listingId: 1, createdAt: -1 }),
             reviews.createIndex({ sellerId: 1, createdAt: -1 }),
+            // Website feedback: a user's own history + newest-first admin pages.
+            websiteFeedback.createIndex({ userId: 1, createdAt: -1 }),
+            websiteFeedback.createIndex({ createdAt: -1 }),
+            // Page views: per-day rollups, per-kind rollups, 30-min de-dupe lookups.
+            pageViews.createIndex({ day: 1 }),
+            pageViews.createIndex({ kind: 1, day: 1 }),
+            pageViews.createIndex({ visitorId: 1, path: 1, createdAt: -1 }),
             // One active application per user at a time. The composite index
             // below serves lookups; the unique partial index makes the
             // "one pending application" rule hold under concurrent submits

@@ -3,8 +3,10 @@ import assert from "node:assert/strict";
 import { ObjectId } from "mongodb";
 
 import { requireRole, normalizeRole } from "../src/middlewares/authMiddleware.js";
-import { auditLogs, categories, listings, orders, payments, reviews, users } from "../src/config/db.js";
+import { auditLogs, categories, listings, orders, pageViews, payments, reviews, sellerApplications, users, websiteFeedback } from "../src/config/db.js";
 import * as adminService from "../src/modules/admin/admin.service.js";
+import * as analyticsService from "../src/modules/analytics/analytics.service.js";
+import * as feedbackService from "../src/modules/feedback/feedback.service.js";
 import * as listingService from "../src/modules/listings/listings.service.js";
 import * as orderService from "../src/modules/orders/orders.service.js";
 import * as paymentService from "../src/modules/payments/payments.service.js";
