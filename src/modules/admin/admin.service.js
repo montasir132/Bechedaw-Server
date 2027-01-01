@@ -7,10 +7,12 @@ import { ObjectId } from "mongodb";
 import { auditLogs, users } from "../../config/db.js";
 import { isValidId, asString, contains, roleQuery, getPagination, pageBody } from "../../utils/helpers.js";
 import { normalizeRole } from "../../middlewares/authMiddleware.js";
+import { isPremium } from "../../utils/subscription.js";
 
 const USER_LIST_FIELDS = {
     name: 1, email: 1, image: 1, role: 1, isBlocked: 1, isBanned: 1,
     sellerStatus: 1, sellerSuspended: 1, businessName: 1,
+    subscriptionPlan: 1, subscriptionStatus: 1, subscriptionExpiresAt: 1,
     phone: 1, address: 1, createdAt: 1, updatedAt: 1,
 };
 
@@ -51,7 +53,15 @@ export const listUsers = async (query) => {
         users.find(filter, { projection: USER_LIST_FIELDS }).sort({ createdAt: -1 }).skip(pg.skip).limit(pg.limit).toArray(),
         users.countDocuments(filter),
     ]);
-    const data = items.map((u) => ({ ...u, id: String(u._id), role: normalizeRole(u.role), isBanned: Boolean(u.isBanned ?? u.isBlocked) }));
+    const data = items.map((u) => ({
+        ...u,
+        id: String(u._id),
+        role: normalizeRole(u.role),
+        isBanned: Boolean(u.isBanned ?? u.isBlocked),
+        // Backend-computed premium flag for the admin badge (active +
+        // approved only; expired/cancelled subscriptions read false).
+        isPremium: isPremium(u),
+    }));
     return { status: 200, body: pageBody("Users fetched", data, total, pg) };
 };
 
@@ -206,7 +216,7 @@ export const updateUserRole = async (actor, id, body) => {
                   updatedAt: now,
               }
             : newRole === "admin"
-              ? { role: "admin", updatedAt: now }
+              ? { role: "admin", sellerStatus: null, sellerSuspended: false, updatedAt: now }
               : { role: "user", sellerStatus: null, sellerSuspended: false, updatedAt: now };
 
     const result = await users.updateOne({ _id: target._id }, { $set: set });
@@ -231,6 +241,8 @@ export const listAuditLogs = async (query) => {
     const filter = {};
     const action = asString(query.action);
     if (action) filter.action = action;
+    const targetId = asString(query.targetId);
+    if (targetId) filter.targetId = targetId;
     const search = asString(query.search);
     if (search) filter.$or = [{ actorEmail: contains(search) }, { targetEmail: contains(search) }];
 

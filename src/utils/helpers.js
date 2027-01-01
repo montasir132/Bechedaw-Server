@@ -1,6 +1,7 @@
 // Shared string/id/query helpers used across every module.
 import { ObjectId } from "mongodb";
 import { users } from "../config/db.js";
+import { isPremium } from "./subscription.js";
 
 export const isValidId = (id) => typeof id === "string" && /^[0-9a-fA-F]{24}$/.test(id);
 export const asString = (v) => (typeof v === "string" && v.trim() !== "" ? v.trim() : null); // blocks ?x[$ne]=1
@@ -23,9 +24,10 @@ export const oneOf = (list) => list.slice(0, -1).join(", ") + " or " + list.at(-
 export const getPagination = (query) => {
     // `page` is capped: an unbounded value pushes skip past int64 and the
     // driver throws, turning a harmless filter into a 500.
-    const rawPage = parseInt(query.page, 10);
+    const q = query ?? {};
+    const rawPage = parseInt(q.page, 10);
     const page = Number.isFinite(rawPage) ? Math.min(Math.max(rawPage, 1), 1_000_000) : 1;
-    const limit = Math.min(Math.max(parseInt(query.limit, 10) || 10, 1), 100);
+    const limit = Math.min(Math.max(parseInt(q.limit, 10) || 10, 1), 100);
     return { page, limit, skip: (page - 1) * limit };
 };
 
@@ -70,16 +72,23 @@ export const attachVendorNames = async (items) => {
  * The label drops a trailing "Id": sellerId -> sellerName, buyerId -> buyerName.
  */
 export const attachUserNames = async (items, field, { email = false } = {}) => {
+    const label = field.replace(/Id$/, "");
     const ids = [...new Set(items.map((i) => i[field]))].filter(isValidId);
-    if (!ids.length) return items.map((i) => ({ ...i, [`${field.replace(/Id$/, "")}Name`]: null }));
+    // Subscription fields ride along so every payload built on this helper
+    // carries a backend-computed `${label}Premium` flag (active+approved
+    // premium ONLY - see isPremium in utils/subscription.js). The raw
+    // subscription fields themselves are never copied onto the item.
+    const projection = email
+        ? { name: 1, email: 1, subscriptionPlan: 1, subscriptionStatus: 1, subscriptionExpiresAt: 1 }
+        : { name: 1, subscriptionPlan: 1, subscriptionStatus: 1, subscriptionExpiresAt: 1 };
+    if (!ids.length) return items.map((i) => ({ ...i, [`${label}Name`]: null, [`${label}Premium`]: false }));
     const docs = await users
-        .find({ _id: { $in: ids.map((i) => new ObjectId(i)) } }, { projection: email ? { name: 1, email: 1 } : { name: 1 } })
+        .find({ _id: { $in: ids.map((i) => new ObjectId(i)) } }, { projection })
         .toArray();
     const byId = new Map(docs.map((d) => [String(d._id), d]));
-    const label = field.replace(/Id$/, "");
     return items.map((item) => {
         const doc = byId.get(item[field]);
-        const out = { ...item, [`${label}Name`]: doc?.name ?? null };
+        const out = { ...item, [`${label}Name`]: doc?.name ?? null, [`${label}Premium`]: isPremium(doc) };
         if (email) out[`${label}Email`] = doc?.email ?? null;
         return out;
     });

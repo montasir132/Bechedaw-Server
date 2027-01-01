@@ -17,6 +17,8 @@ import { getFreeSlots } from "../src/utils/subscription.js";
 import { stripe, stripeWebhookSecret } from "../src/config/stripe.js";
 import * as passwordResetService from "../src/modules/passwordReset/passwordReset.service.js";
 import { detectLanguage, extractSearchIntent, looksLikeMarketplaceQuery, status as assistantStatus } from "../src/modules/assistant/assistant.service.js";
+import * as wishlistService from "../src/modules/wishlist/wishlist.service.js";
+import { attachUserNames, getPagination } from "../src/utils/helpers.js";
 
 function stub(target, key, value) {
     const previous = Object.getOwnPropertyDescriptor(target, key);
@@ -622,6 +624,105 @@ test("assistant separates marketplace questions from unrelated questions", () =>
     assert.equal(looksLikeMarketplaceQuery("dhakay phone ache?"), true);
     assert.equal(looksLikeMarketplaceQuery("What is the capital of France?"), false);
     assert.equal(looksLikeMarketplaceQuery("Who won the football match yesterday?"), false);
+});
+
+test("getPagination tolerates a missing query (wishlist 500 regression)", () => {
+    assert.deepEqual(getPagination(undefined), { page: 1, limit: 10, skip: 0 });
+    assert.deepEqual(getPagination({}), { page: 1, limit: 10, skip: 0 });
+    assert.deepEqual(getPagination({ page: "2", limit: "5" }), { page: 2, limit: 5, skip: 5 });
+});
+
+test("wishlist list returns saved listings in order and drops missing ones", async () => {
+    const userId = new ObjectId().toHexString();
+    const keep = new ObjectId();
+    const gone = new ObjectId();
+    const restoreUser = stub(users, "findOne", async () => ({ wishlist: [String(keep), String(gone)] }));
+    const restoreFind = stub(listings, "find", () => ({ toArray: async () => [{ _id: keep, title: "Kept", status: "approved" }] }));
+    try {
+        // No query argument at all (the old controller bug) must not throw.
+        const r = await wishlistService.list({ id: userId });
+        assert.equal(r.status, 200);
+        assert.equal(r.body.total, 1);
+        assert.equal(String(r.body.data[0]._id), String(keep));
+    } finally {
+        restoreUser();
+        restoreFind();
+    }
+});
+
+test("wishlist toggle adds once (addToSet) and removes on second call", async () => {
+    const userId = new ObjectId().toHexString();
+    const listingId = new ObjectId();
+    let saved = [];
+    const restoreListing = stub(listings, "findOne", async () => ({ _id: listingId, status: "approved" }));
+    const restoreUser = stub(users, "findOne", async () => ({ wishlist: [...saved] }));
+    const restoreUpdate = stub(users, "updateOne", async (_f, update) => {
+        if (update.$addToSet) saved = [...new Set([...saved, String(listingId)])];
+        if (update.$pull) saved = saved.filter((x) => x !== String(listingId));
+        return { matchedCount: 1 };
+    });
+    try {
+        const add = await wishlistService.toggle({ id: userId }, { listingId: String(listingId) });
+        assert.equal(add.body.data.wishlisted, true);
+        assert.deepEqual(saved, [String(listingId)]);
+        const remove = await wishlistService.toggle({ id: userId }, { listingId: String(listingId) });
+        assert.equal(remove.body.data.wishlisted, false);
+        assert.deepEqual(saved, []);
+        const badId = await wishlistService.toggle({ id: userId }, { listingId: "nope" });
+        assert.equal(badId.status, 400);
+    } finally {
+        restoreListing();
+        restoreUser();
+        restoreUpdate();
+    }
+});
+
+test("attachUserNames flags sellerPremium only for active approved premium", async () => {
+    const active = new ObjectId();
+    const expired = new ObjectId();
+    const pastDue = new ObjectId();
+    const free = new ObjectId();
+    const docs = [
+        { _id: active, name: "Active", subscriptionPlan: "premium", subscriptionStatus: "active" },
+        { _id: expired, name: "Expired", subscriptionPlan: "premium", subscriptionStatus: "active", subscriptionExpiresAt: new Date(Date.now() - 1000) },
+        // subscriptionStatus wins over dates: past_due is never premium.
+        { _id: pastDue, name: "PastDue", subscriptionPlan: "premium", subscriptionStatus: "past_due", subscriptionExpiresAt: new Date(Date.now() + 864e5) },
+        { _id: free, name: "Free", subscriptionPlan: "free" },
+    ];
+    const restoreFind = stub(users, "find", () => ({ toArray: async () => docs }));
+    try {
+        const items = [{ sellerId: String(active) }, { sellerId: String(expired) }, { sellerId: String(pastDue) }, { sellerId: String(free) }, { sellerId: "missing" }];
+        const out = await attachUserNames(items, "sellerId");
+        assert.deepEqual(out.map((i) => i.sellerPremium), [true, false, false, false, false]);
+        assert.equal(out[0].sellerName, "Active");
+        assert.equal(out[4].sellerName, null);
+        // Raw subscription fields must not leak onto listing payloads.
+        assert.ok(!("subscriptionPlan" in out[0]));
+    } finally {
+        restoreFind();
+    }
+});
+
+test("audit log listing filters by targetId for per-user role history", async () => {
+    let seenFilter = null;
+    const chain = {
+        sort() { return this; },
+        skip() { return this; },
+        limit() { return this; },
+        async toArray() { return [{ _id: new ObjectId(), action: "role_change" }]; },
+    };
+    const restoreFind = stub(auditLogs, "find", (filter) => { seenFilter = filter; return chain; });
+    const restoreCount = stub(auditLogs, "countDocuments", async () => 1);
+    try {
+        const r = await adminService.listAuditLogs({ action: "role_change", targetId: "user-123" });
+        assert.equal(r.status, 200);
+        assert.equal(seenFilter.action, "role_change");
+        assert.equal(seenFilter.targetId, "user-123");
+        assert.equal(r.body.total, 1);
+    } finally {
+        restoreFind();
+        restoreCount();
+    }
 });
 
 test("assistant status reports language support and now-unavailable Gemini as local engine", async () => {

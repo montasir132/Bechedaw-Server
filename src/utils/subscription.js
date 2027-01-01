@@ -9,11 +9,14 @@ export const PREMIUM_SUBSCRIPTION_STATUSES = ["active", "trialing"];
 
 export const isPremium = (vendor) => {
     if (!vendor || vendor.subscriptionPlan !== "premium") return false;
-    // subscriptionStatus is kept current by the webhook and wins when present
-    // (past_due / canceled → not premium). Older records without it fall back
-    // to the expiry date.
+    // An expiry date in the past always wins: even if a stale "active"
+    // status was never cleaned up by the webhook, an expired subscription
+    // must not read as premium (listing limits, premium badge).
+    if (vendor.subscriptionExpiresAt && new Date(vendor.subscriptionExpiresAt).getTime() <= Date.now()) return false;
+    // Otherwise subscriptionStatus (kept current by the webhook) decides:
+    // past_due / canceled are never premium.
     if (vendor.subscriptionStatus) return PREMIUM_SUBSCRIPTION_STATUSES.includes(vendor.subscriptionStatus);
-    return !vendor.subscriptionExpiresAt || new Date(vendor.subscriptionExpiresAt).getTime() > Date.now();
+    return true;
 };
 
 export const subscriptionProjection = { subscriptionPlan: 1, subscriptionStatus: 1, subscriptionExpiresAt: 1 };

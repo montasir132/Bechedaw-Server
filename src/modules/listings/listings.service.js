@@ -5,7 +5,7 @@ import { ObjectId } from "mongodb";
 import { categories, listings, orders, reviews, users } from "../../config/db.js";
 import { asString, attachUserNames, contains, getPagination, isValidId, pageBody, readStatus, sum, countByStatus } from "../../utils/helpers.js";
 import { bad, collect, isImageURL, numInRange, oneOfVal, strInRange, trimmed } from "../../utils/validate.js";
-import { getFreeSlots } from "../../utils/subscription.js";
+import { getFreeSlots, isPremium } from "../../utils/subscription.js";
 
 export const LISTING_STATUSES = ["pending", "approved", "rejected", "inactive", "sold"];
 export const CONDITIONS = ["new", "like-new", "used", "refurbished"];
@@ -173,10 +173,10 @@ export const details = async (id, user) => {
     if (isValidId(doc.sellerId)) {
         const seller = await users.findOne(
             { _id: new ObjectId(doc.sellerId) },
-            { projection: { name: 1, image: 1, businessName: 1, createdAt: 1, sellerStatus: 1 } }
+            { projection: { name: 1, image: 1, businessName: 1, createdAt: 1, sellerStatus: 1, subscriptionPlan: 1, subscriptionStatus: 1, subscriptionExpiresAt: 1 } }
         );
         withSeller.seller = seller
-            ? { name: seller.name, image: seller.image ?? null, businessName: seller.businessName ?? null, memberSince: seller.createdAt ?? null, sellerStatus: seller.sellerStatus ?? null }
+            ? { name: seller.name, image: seller.image ?? null, businessName: seller.businessName ?? null, memberSince: seller.createdAt ?? null, sellerStatus: seller.sellerStatus ?? null, isPremium: isPremium(seller) }
             : null;
     }
     // Review rollup for the details page (empty until the first delivery).

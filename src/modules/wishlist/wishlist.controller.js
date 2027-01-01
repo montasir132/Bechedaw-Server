@@ -7,6 +7,6 @@ export const toggle = async (req, res) => {
 };
 
 export const list = async (req, res) => {
-    const r = await wishlistService.list(req.user);
+    const r = await wishlistService.list(req.user, req.query);
     res.status(r.status).send(r.body);
 };
